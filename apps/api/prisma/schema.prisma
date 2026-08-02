@@ -1,0 +1,65 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String    @id @default(cuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  createdAt    DateTime  @default(now())
+
+  roadmaps      Roadmap[]
+  refreshTokens RefreshToken[]
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  jti       String    @unique
+  tokenHash String
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model Roadmap {
+  id          String      @id @default(cuid())
+  title       String
+  description String?
+  ownerId     String
+  owner       User        @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  milestones  Milestone[]
+  isPublic    Boolean     @default(false)
+  createdAt   DateTime    @default(now())
+
+  @@index([ownerId])
+}
+
+enum MilestoneStatus {
+  pending
+  done
+}
+
+model Milestone {
+  id          String          @id @default(cuid())
+  roadmapId   String
+  roadmap     Roadmap         @relation(fields: [roadmapId], references: [id], onDelete: Cascade)
+  title       String
+  description String?
+  status      MilestoneStatus @default(pending)
+  createdAt   DateTime        @default(now())
+
+  dependsOn  Milestone[] @relation("MilestoneDependencies")
+  requiredBy Milestone[] @relation("MilestoneDependencies")
+
+  @@index([roadmapId])
+}
