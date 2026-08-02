@@ -7,3 +7,6 @@ build/
 *.tsbuildinfo
 coverage/
 .DS_Store
+
+.vercel
+.env*
