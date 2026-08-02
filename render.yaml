@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: skillforge-api
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: >-
+      npm install &&
+      npx prisma generate --schema apps/api/prisma/schema.prisma &&
+      npm run build -w apps/api &&
+      npx prisma migrate deploy --schema apps/api/prisma/schema.prisma
+    startCommand: node apps/api/dist/main.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        sync: false
+      - key: JWT_REFRESH_SECRET
+        sync: false
+      - key: JWT_ACCESS_TTL
+        value: 15m
+      - key: JWT_REFRESH_TTL
+        value: 30d
+      - key: WEB_ORIGIN
+        sync: false
