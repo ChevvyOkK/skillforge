@@ -1,5 +1,9 @@
 # SkillForge
 
+![Next.js](https://img.shields.io/badge/Next.js-000000?logo=nextdotjs&logoColor=white) ![NestJS](https://img.shields.io/badge/NestJS-E0234E?logo=nestjs&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white) ![Prisma](https://img.shields.io/badge/Prisma-2D3748?logo=prisma&logoColor=white)
+
+**Демо (фронтенд):** https://skillforge-rouge-six.vercel.app
+
 Платформа для построения персональных дорожных карт обучения с зависимостями между этапами
 и автоматическим пересчётом прогресса.
 
