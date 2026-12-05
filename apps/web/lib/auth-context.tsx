@@ -46,13 +46,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [user, setUser] = useState<PublicUser | null>(null);
   const accessTokenRef = useRef<string | null>(null);
+  const refreshInFlight = useRef<Promise<string | null> | null>(null);
 
   const getAccessToken = useCallback(() => accessTokenRef.current, []);
 
-  const refresh = useCallback(async () => {
-    const token = await refreshAccessToken();
-    accessTokenRef.current = token;
-    return token;
+  const refresh = useCallback(() => {
+    refreshInFlight.current ??= refreshAccessToken()
+      .then((token) => {
+        accessTokenRef.current = token;
+        return token;
+      })
+      .finally(() => { refreshInFlight.current = null; });
+    return refreshInFlight.current;
   }, []);
 
   const api = useMemo(() => createAuthClient(getAccessToken, refresh), [getAccessToken, refresh]);

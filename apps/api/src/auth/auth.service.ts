@@ -1,17 +1,17 @@
+import { randomUUID } from "node:crypto";
 import {
   ConflictException,
   Injectable,
   UnauthorizedException,
 } from "@nestjs/common";
-import { JwtService } from "@nestjs/jwt";
+import { JwtService, type JwtSignOptions } from "@nestjs/jwt";
 import bcrypt from "bcryptjs";
-import { v4 as uuidv4 } from "uuid";
 import type { RegisterInput, LoginInput, PublicUser } from "@skillforge/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { parseTtlMs } from "./ttl.util";
 import type { RefreshTokenPayload } from "./types";
 
-const ACCESS_TTL = process.env.JWT_ACCESS_TTL ?? "15m";
+const ACCESS_TTL = (process.env.JWT_ACCESS_TTL ?? "15m") as Extract<JwtSignOptions["expiresIn"], string>;
 const REFRESH_TTL = process.env.JWT_REFRESH_TTL ?? "30d";
 
 type TokenPair = {
@@ -62,8 +62,9 @@ export class AuthService {
     return user;
   }
 
-  private async issueTokenPair(userId: string): Promise<TokenPair> {
-    const jti = uuidv4();
+  private async prepareTokenPair(userId: string) {
+    const jti = randomUUID();
+    const refreshTtlMs = parseTtlMs(REFRESH_TTL);
 
     const accessToken = this.jwt.sign(
       { sub: userId, type: "access" },
@@ -71,26 +72,22 @@ export class AuthService {
     );
     const refreshToken = this.jwt.sign(
       { sub: userId, jti, type: "refresh" },
-      { secret: process.env.JWT_REFRESH_SECRET, expiresIn: REFRESH_TTL },
+      { secret: process.env.JWT_REFRESH_SECRET, expiresIn: refreshTtlMs / 1000 },
     );
 
-    const refreshTokenExpiresAt = new Date(Date.now() + parseTtlMs(REFRESH_TTL));
+    const refreshTokenExpiresAt = new Date(Date.now() + refreshTtlMs);
     const tokenHash = await bcrypt.hash(refreshToken, 10);
 
-    await this.prisma.refreshToken.create({
-      data: {
-        jti,
-        tokenHash,
-        userId,
-        expiresAt: refreshTokenExpiresAt,
-      },
-    });
-
-    return { accessToken, refreshToken, refreshTokenExpiresAt };
+    return {
+      tokens: { accessToken, refreshToken, refreshTokenExpiresAt },
+      record: { jti, tokenHash, userId, expiresAt: refreshTokenExpiresAt },
+    };
   }
 
-  async login(userId: string) {
-    return this.issueTokenPair(userId);
+  async login(userId: string): Promise<TokenPair> {
+    const { tokens, record } = await this.prepareTokenPair(userId);
+    await this.prisma.refreshToken.create({ data: record });
+    return tokens;
   }
 
   /** Rotates a refresh token: validates it against the stored hash, revokes it, and issues a new pair. */
@@ -114,12 +111,19 @@ export class AuthService {
       throw new UnauthorizedException("Refresh token mismatch");
     }
 
-    await this.prisma.refreshToken.update({
-      where: { jti: payload.jti },
-      data: { revokedAt: new Date() },
+    const replacement = await this.prepareTokenPair(payload.sub);
+    await this.prisma.$transaction(async (db) => {
+      const now = new Date();
+      const revoked = await db.refreshToken.updateMany({
+        where: { jti: payload.jti, userId: payload.sub, revokedAt: null, expiresAt: { gt: now } },
+        data: { revokedAt: now },
+      });
+      if (revoked.count !== 1) {
+        throw new UnauthorizedException("Refresh token expired or revoked");
+      }
+      await db.refreshToken.create({ data: replacement.record });
     });
-
-    return this.issueTokenPair(payload.sub);
+    return replacement.tokens;
   }
 
   async logout(jti: string) {

@@ -4,6 +4,7 @@ import { AuthService } from "./auth.service";
 import type { PrismaService } from "../prisma/prisma.service";
 
 type MockPrisma = {
+  $transaction: jest.Mock;
   user: {
     findUnique: jest.Mock;
     create: jest.Mock;
@@ -11,21 +12,22 @@ type MockPrisma = {
   refreshToken: {
     findUnique: jest.Mock;
     create: jest.Mock;
-    update: jest.Mock;
     updateMany: jest.Mock;
   };
 };
 
 function makePrismaMock(): MockPrisma {
-  return {
+  const db: MockPrisma = {
+    $transaction: jest.fn(),
     user: { findUnique: jest.fn(), create: jest.fn() },
     refreshToken: {
       findUnique: jest.fn(),
       create: jest.fn(),
-      update: jest.fn(),
       updateMany: jest.fn(),
     },
   };
+  db.$transaction.mockImplementation((write) => write(db));
+  return db;
 }
 
 function makeJwtMock() {
@@ -196,12 +198,12 @@ describe("AuthService", () => {
         expiresAt: new Date(Date.now() + 100_000),
         tokenHash: realHash,
       });
-      prisma.refreshToken.create.mockResolvedValue({});
+      prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
 
       const tokens = await service.rotateRefreshToken(payload, "the-real-token");
 
-      expect(prisma.refreshToken.update).toHaveBeenCalledWith({
-        where: { jti: "jti-1" },
+      expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
+        where: { jti: "jti-1", userId: "u1", revokedAt: null, expiresAt: { gt: expect.any(Date) } },
         data: { revokedAt: expect.any(Date) },
       });
       expect(tokens.accessToken).toBeDefined();

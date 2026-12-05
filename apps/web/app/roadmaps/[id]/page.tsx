@@ -8,6 +8,24 @@ import { AuthGuard } from "@/components/AuthGuard";
 import { ProgressBar } from "@/components/ProgressBar";
 import { ApiError } from "@/lib/api";
 
+const milestoneErrors: Record<string, string> = {
+  "A milestone cannot depend on itself": "Этап не может зависеть от самого себя.",
+  "dependsOn must reference existing milestones in the same roadmap":
+    "Выберите существующие этапы из этой дорожной карты.",
+  "This dependency would create a cycle in the roadmap":
+    "Эта зависимость создаст цикл. Измените список зависимостей.",
+  "Reopen the milestone before adding unfinished dependencies":
+    "Верните этап в работу, прежде чем добавлять незавершённые зависимости.",
+  "Cannot complete a milestone before its dependencies are done":
+    "Сначала завершите этапы, от которых зависит этот этап.",
+  "Reopen completed dependent milestones first":
+    "Сначала верните в работу выполненные этапы, которые зависят от этого этапа.",
+};
+
+function milestoneErrorMessage(error: unknown, fallback: string) {
+  return error instanceof ApiError ? milestoneErrors[error.message] ?? fallback : fallback;
+}
+
 function MilestoneRow({
   milestone,
   allMilestones,
@@ -39,9 +57,9 @@ function MilestoneRow({
   if (editing) {
     const candidates = allMilestones.filter((m) => m.id !== milestone.id);
     return (
-      <div className="milestone" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
-        <input value={title} onChange={(e) => setTitle(e.target.value)} />
-        <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+      <div role="group" aria-label={milestone.title} className="milestone" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+        <input aria-label="Заголовок этапа" value={title} onChange={(e) => setTitle(e.target.value)} />
+        <textarea aria-label="Описание этапа" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
         {candidates.length > 0 && (
           <div>
             <div className="muted" style={{ marginBottom: 4 }}>
@@ -69,7 +87,7 @@ function MilestoneRow({
             </div>
           </div>
         )}
-        {error && <p className="error">{error}</p>}
+        {error && <p role="alert" className="error">{error}</p>}
         <div style={{ display: "flex", gap: 8 }}>
           <button
             className="btn"
@@ -92,9 +110,10 @@ function MilestoneRow({
   }
 
   return (
-    <div className="milestone">
+    <div role="group" aria-label={milestone.title} className="milestone">
       <button
         className={`milestone-check${done ? " done" : ""}`}
+        aria-label={`${done ? "Вернуть в работу" : "Завершить"}: ${milestone.title}`}
         disabled={disabled}
         title={disabled ? "Сначала выполните зависимости" : undefined}
         onClick={() => onToggle(milestone)}
@@ -126,12 +145,12 @@ function MilestoneRow({
   );
 }
 
-function RoadmapDetail() {
-  const { id } = useParams<{ id: string }>();
+function RoadmapDetail({ id }: { id: string }) {
   const router = useRouter();
   const { api } = useAuth();
   const [roadmap, setRoadmap] = useState<Roadmap | null>(null);
-  const [notFound, setNotFound] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [dependsOn, setDependsOn] = useState<string[]>([]);
@@ -144,21 +163,22 @@ function RoadmapDetail() {
   const [editingMilestoneId, setEditingMilestoneId] = useState<string | null>(null);
   const [milestoneError, setMilestoneError] = useState<string | null>(null);
 
-  async function load() {
-    try {
-      const data = await api.get<Roadmap>(`/roadmaps/${id}`);
-      setRoadmap(data);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) setNotFound(true);
-    }
-  }
-
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+    let active = true;
+    api.get<Roadmap>(`/roadmaps/${id}`).then((data) => {
+      if (active) setRoadmap(data);
+    }).catch((err) => {
+      if (!active) return;
+      const message = err instanceof ApiError
+        ? ({ 401: "Сессия истекла. Войдите снова.", 403: "У вас нет доступа к этой карте.", 404: "Дорожная карта не найдена." } as Record<number, string>)[err.status]
+        : undefined;
+      setLoadError(message ?? "Не удалось загрузить дорожную карту.");
+    });
+    return () => { active = false; };
+  }, [api, id, retry]);
 
   async function onToggle(milestone: Milestone) {
+    setError(null);
     const nextStatus = milestone.status === "done" ? "pending" : "done";
     try {
       const updated = await api.patch<Roadmap>(
@@ -167,7 +187,7 @@ function RoadmapDetail() {
       );
       setRoadmap(updated);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Не удалось обновить этап");
+      setError(milestoneErrorMessage(err, "Не удалось обновить этап."));
     }
   }
 
@@ -184,9 +204,13 @@ function RoadmapDetail() {
       setTitle("");
       setDescription("");
       setDependsOn([]);
-      await load();
+      try {
+        setRoadmap(await api.get<Roadmap>(`/roadmaps/${id}`));
+      } catch {
+        setLoadError("Этап добавлен. Не удалось обновить дорожную карту.");
+      }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Не удалось добавить этап");
+      setError(milestoneErrorMessage(err, "Не удалось добавить этап."));
     } finally {
       setPending(false);
     }
@@ -200,26 +224,25 @@ function RoadmapDetail() {
   ): Promise<boolean> {
     setMilestoneError(null);
     try {
-      await api.patch<Roadmap>(`/roadmaps/${id}/milestones/${milestoneId}`, {
+      const updated = await api.patch<Roadmap>(`/roadmaps/${id}/milestones/${milestoneId}`, {
         title: newTitle,
-        description: newDescription || undefined,
+        description: newDescription || null,
+        dependsOn: newDependsOn,
       });
-      const updated = await api.patch<Roadmap>(
-        `/roadmaps/${id}/milestones/${milestoneId}/dependencies`,
-        { dependsOn: newDependsOn },
-      );
       setRoadmap(updated);
       return true;
     } catch (err) {
-      setMilestoneError(err instanceof ApiError ? err.message : "Не удалось изменить этап");
+      setMilestoneError(milestoneErrorMessage(err, "Не удалось изменить этап."));
       return false;
     }
   }
 
   async function onDeleteMilestone(milestoneId: string) {
+    setError(null);
     try {
       const updated = await api.del<Roadmap>(`/roadmaps/${id}/milestones/${milestoneId}`);
       setRoadmap(updated);
+      setDependsOn((selected) => selected.filter((item) => item !== milestoneId));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Не удалось удалить этап");
     }
@@ -227,10 +250,11 @@ function RoadmapDetail() {
 
   async function onSaveRoadmap() {
     if (!roadmapTitle.trim()) return;
+    setError(null);
     try {
       const updated = await api.patch<Roadmap>(`/roadmaps/${id}`, {
         title: roadmapTitle.trim(),
-        description: roadmapDescription || undefined,
+        description: roadmapDescription || null,
       });
       setRoadmap(updated);
       setEditingRoadmap(false);
@@ -250,6 +274,7 @@ function RoadmapDetail() {
   }
 
   async function onToggleVisibility() {
+    setError(null);
     if (!roadmap) return;
     try {
       const updated = await api.patch<Roadmap>(`/roadmaps/${id}/visibility`, {
@@ -267,10 +292,13 @@ function RoadmapDetail() {
     );
   }
 
-  if (notFound) {
+  if (loadError) {
     return (
       <div className="container">
-        <p className="muted">Дорожная карта не найдена.</p>
+        <p role="alert" className="error">{loadError}</p>
+        <button className="btn-ghost" onClick={() => { setLoadError(null); setRetry(retry + 1); }}>
+          Повторить
+        </button>
       </div>
     );
   }
@@ -344,6 +372,7 @@ function RoadmapDetail() {
         </div>
       )}
 
+      {error && <p role="alert" className="error">{error}</p>}
       <div style={{ margin: "16px 0 24px" }}>
         <ProgressBar value={roadmap.progress} />
       </div>
@@ -354,7 +383,7 @@ function RoadmapDetail() {
         )}
         {roadmap.milestones.map((m) => (
           <MilestoneRow
-            key={m.id}
+            key={`${m.id}-${editingMilestoneId === m.id}`}
             milestone={m}
             allMilestones={roadmap.milestones}
             editing={editingMilestoneId === m.id}
@@ -376,6 +405,8 @@ function RoadmapDetail() {
           <label htmlFor="m-title">Новый этап</label>
           <input
             id="m-title"
+            minLength={3}
+            maxLength={160}
             required
             value={title}
             onChange={(e) => setTitle(e.target.value)}
@@ -411,7 +442,6 @@ function RoadmapDetail() {
             </div>
           </div>
         )}
-        {error && <p className="error">{error}</p>}
         <button className="btn" type="submit" disabled={pending}>
           {pending ? "Добавляем…" : "Добавить этап"}
         </button>
@@ -421,9 +451,10 @@ function RoadmapDetail() {
 }
 
 export default function RoadmapDetailPage() {
+  const { id } = useParams<{ id: string }>();
   return (
     <AuthGuard>
-      <RoadmapDetail />
+      <RoadmapDetail key={id} id={id} />
     </AuthGuard>
   );
 }

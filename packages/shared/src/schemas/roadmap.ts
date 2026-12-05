@@ -8,7 +8,7 @@ export type CreateRoadmapInput = z.infer<typeof createRoadmapSchema>;
 
 export const updateRoadmapSchema = z.object({
   title: z.string().min(3).max(120),
-  description: z.string().max(2000).optional(),
+  description: z.string().max(2000).nullable().optional(),
 });
 export type UpdateRoadmapInput = z.infer<typeof updateRoadmapSchema>;
 
@@ -21,7 +21,8 @@ export type CreateMilestoneInput = z.infer<typeof createMilestoneSchema>;
 
 export const updateMilestoneSchema = z.object({
   title: z.string().min(3).max(160),
-  description: z.string().max(2000).optional(),
+  description: z.string().max(2000).nullable().optional(),
+  dependsOn: z.array(z.string()).optional(),
 });
 export type UpdateMilestoneInput = z.infer<typeof updateMilestoneSchema>;
 

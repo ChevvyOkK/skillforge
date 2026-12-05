@@ -12,14 +12,22 @@ function RoadmapsList() {
   const { api } = useAuth();
   const router = useRouter();
   const [roadmaps, setRoadmaps] = useState<Roadmap[] | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
-    api.get<Roadmap[]>("/roadmaps").then(setRoadmaps);
-  }, [api]);
+    let active = true;
+    api.get<Roadmap[]>("/roadmaps").then((data) => {
+      if (active) setRoadmaps(data);
+    }).catch(() => {
+      if (active) setLoadError(true);
+    });
+    return () => { active = false; };
+  }, [api, attempt]);
 
   async function onCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -77,7 +85,15 @@ function RoadmapsList() {
         </button>
       </form>
 
-      {roadmaps === null && <p className="muted">Загрузка…</p>}
+      {loadError && (
+        <>
+          <p role="alert" className="error">Не удалось загрузить дорожные карты.</p>
+          <button className="btn-ghost" onClick={() => { setLoadError(false); setAttempt(attempt + 1); }}>
+            Повторить
+          </button>
+        </>
+      )}
+      {!loadError && roadmaps === null && <p className="muted">Загрузка…</p>}
       {roadmaps?.length === 0 && (
         <p className="muted">Пока нет ни одной дорожной карты — создайте первую выше.</p>
       )}

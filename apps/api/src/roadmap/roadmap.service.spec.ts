@@ -3,6 +3,8 @@ import { RoadmapService } from "./roadmap.service";
 import type { PrismaService } from "../prisma/prisma.service";
 
 type MockPrisma = {
+  $transaction: jest.Mock;
+  $queryRaw: jest.Mock;
   roadmap: {
     create: jest.Mock;
     findMany: jest.Mock;
@@ -12,15 +14,15 @@ type MockPrisma = {
   };
   milestone: {
     create: jest.Mock;
-    findMany: jest.Mock;
-    findUnique: jest.Mock;
     update: jest.Mock;
     delete: jest.Mock;
   };
 };
 
 function makePrismaMock(): MockPrisma {
-  return {
+  const db: MockPrisma = {
+    $transaction: jest.fn(),
+    $queryRaw: jest.fn().mockResolvedValue([{ ownerId: "owner-1" }]),
     roadmap: {
       create: jest.fn(),
       findMany: jest.fn(),
@@ -30,12 +32,12 @@ function makePrismaMock(): MockPrisma {
     },
     milestone: {
       create: jest.fn(),
-      findMany: jest.fn(),
-      findUnique: jest.fn(),
       update: jest.fn(),
       delete: jest.fn(),
     },
   };
+  db.$transaction.mockImplementation((write) => write(db));
+  return db;
 }
 
 function baseRoadmap(overrides: Partial<Record<string, unknown>> = {}) {
@@ -150,7 +152,6 @@ describe("RoadmapService", () => {
   describe("addMilestone", () => {
     it("rejects dependsOn ids that don't exist in the same roadmap", async () => {
       prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap());
-      prisma.milestone.findMany.mockResolvedValue([]); // none of the requested ids matched
 
       await expect(
         service.addMilestone("owner-1", "roadmap-1", {
@@ -190,7 +191,7 @@ describe("RoadmapService", () => {
       });
     });
 
-    it("always allows moving a milestone back to pending", async () => {
+    it("allows reopening a completed milestone with no completed dependents", async () => {
       const roadmap = baseRoadmap({
         milestones: [milestone("m1", "pending"), milestone("m2", "done", ["m1"])],
       });
@@ -207,11 +208,10 @@ describe("RoadmapService", () => {
 
   describe("updateMilestoneDependencies", () => {
     it("rejects a milestone depending on itself", async () => {
-      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap());
-      prisma.milestone.findMany.mockResolvedValue([
-        { id: "m1", dependsOn: [] },
-        { id: "m2", dependsOn: [] },
-      ]);
+      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap({ milestones: [
+        milestone("m1", "pending"),
+        milestone("m2", "pending"),
+      ] }));
 
       await expect(
         service.updateMilestoneDependencies("owner-1", "roadmap-1", "m1", ["m1"]),
@@ -219,8 +219,7 @@ describe("RoadmapService", () => {
     });
 
     it("rejects dependsOn ids outside the roadmap", async () => {
-      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap());
-      prisma.milestone.findMany.mockResolvedValue([{ id: "m1", dependsOn: [] }]);
+      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap({ milestones: [milestone("m1", "pending")] }));
 
       await expect(
         service.updateMilestoneDependencies("owner-1", "roadmap-1", "m1", ["ghost"]),
@@ -230,12 +229,11 @@ describe("RoadmapService", () => {
     it("rejects a dependency that would close a cycle", async () => {
       // Graph: m1 -> m2 -> m3 (m2 depends on m1, m3 depends on m2).
       // Making m1 depend on m3 would close the loop.
-      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap());
-      prisma.milestone.findMany.mockResolvedValue([
-        { id: "m1", dependsOn: [] },
-        { id: "m2", dependsOn: [{ id: "m1" }] },
-        { id: "m3", dependsOn: [{ id: "m2" }] },
-      ]);
+      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap({ milestones: [
+        milestone("m1", "pending"),
+        milestone("m2", "pending", ["m1"]),
+        milestone("m3", "pending", ["m2"]),
+      ] }));
 
       await expect(
         service.updateMilestoneDependencies("owner-1", "roadmap-1", "m1", ["m3"]),
@@ -244,12 +242,11 @@ describe("RoadmapService", () => {
     });
 
     it("accepts a valid, non-cyclic dependency change", async () => {
-      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap());
-      prisma.milestone.findMany.mockResolvedValue([
-        { id: "m1", dependsOn: [] },
-        { id: "m2", dependsOn: [{ id: "m1" }] },
-        { id: "m3", dependsOn: [] },
-      ]);
+      prisma.roadmap.findUnique.mockResolvedValue(baseRoadmap({ milestones: [
+        milestone("m1", "pending"),
+        milestone("m2", "pending", ["m1"]),
+        milestone("m3", "pending"),
+      ] }));
       prisma.milestone.update.mockResolvedValue({});
 
       await service.updateMilestoneDependencies("owner-1", "roadmap-1", "m3", ["m1", "m2"]);

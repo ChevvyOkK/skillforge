@@ -6,25 +6,34 @@ import type { Roadmap } from "@skillforge/shared";
 import { ProgressBar } from "@/components/ProgressBar";
 import { apiGet, ApiError } from "@/lib/api";
 
-export default function PublicRoadmapPage() {
-  const { id } = useParams<{ id: string }>();
+function PublicRoadmap({ id }: { id: string }) {
   const [roadmap, setRoadmap] = useState<Roadmap | null>(null);
-  const [notFound, setNotFound] = useState(false);
+  const [error, setError] = useState<"missing" | "load" | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    let active = true;
     apiGet<Roadmap>(`/public/roadmaps/${id}`)
-      .then(setRoadmap)
+      .then((data) => { if (active) setRoadmap(data); })
       .catch((err) => {
-        if (err instanceof ApiError && err.status === 404) setNotFound(true);
+        if (active) setError(err instanceof ApiError && err.status === 404 ? "missing" : "load");
       });
-  }, [id]);
+    return () => { active = false; };
+  }, [id, attempt]);
 
-  if (notFound) {
+  if (error) {
     return (
       <div className="container">
-        <p className="muted">
-          Эта дорожная карта не найдена или больше не публичная.
+        <p role="alert" className="error">
+          {error === "missing"
+            ? "Эта дорожная карта не найдена или больше не публичная."
+            : "Не удалось загрузить дорожную карту."}
         </p>
+        {error === "load" && (
+          <button className="btn-ghost" onClick={() => { setError(null); setAttempt(attempt + 1); }}>
+            Повторить
+          </button>
+        )}
       </div>
     );
   }
@@ -70,4 +79,9 @@ export default function PublicRoadmapPage() {
       </div>
     </div>
   );
+}
+
+export default function PublicRoadmapPage() {
+  const { id } = useParams<{ id: string }>();
+  return <PublicRoadmap key={id} id={id} />;
 }

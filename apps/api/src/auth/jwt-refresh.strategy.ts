@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
 import { PassportStrategy } from "@nestjs/passport";
 import { Strategy } from "passport-jwt";
 import type { Request } from "express";
@@ -10,11 +11,11 @@ function extractFromCookie(req: Request): string | null {
 
 @Injectable()
 export class JwtRefreshStrategy extends PassportStrategy(Strategy, "jwt-refresh") {
-  constructor() {
+  constructor(config: ConfigService) {
     super({
       jwtFromRequest: extractFromCookie,
       ignoreExpiration: false,
-      secretOrKey: process.env.JWT_REFRESH_SECRET,
+      secretOrKey: config.getOrThrow<string>("JWT_REFRESH_SECRET"),
       passReqToCallback: false,
     });
   }

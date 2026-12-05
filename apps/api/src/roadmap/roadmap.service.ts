@@ -4,13 +4,13 @@ import {
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
 import type {
   CreateMilestoneInput,
   CreateRoadmapInput,
   Milestone,
   MilestoneStatus,
   Roadmap,
-  UpdateMilestoneDependenciesInput,
   UpdateMilestoneInput,
   UpdateRoadmapInput,
 } from "@skillforge/shared";
@@ -74,13 +74,36 @@ export class RoadmapService {
   }
 
   async getForOwner(ownerId: string, roadmapId: string): Promise<Roadmap> {
-    const roadmap = await this.prisma.roadmap.findUnique({
+    return this.toRoadmapDto(await this.getOwnedRoadmap(this.prisma, ownerId, roadmapId));
+  }
+
+  private async getOwnedRoadmap(db: Prisma.TransactionClient, ownerId: string, roadmapId: string) {
+    const roadmap = await db.roadmap.findUnique({
       where: { id: roadmapId },
       include: roadmapWithMilestones,
     });
     if (!roadmap) throw new NotFoundException("Roadmap not found");
     if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
-    return this.toRoadmapDto(roadmap);
+    return roadmap;
+  }
+
+  private withLockedRoadmap<T>(
+    ownerId: string,
+    roadmapId: string,
+    write: (
+      db: Prisma.TransactionClient,
+      roadmap: Awaited<ReturnType<RoadmapService["getOwnedRoadmap"]>>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    return this.prisma.$transaction(async (db) => {
+      // Serialize validation and writes for this roadmap, including concurrent edits.
+      const [row] = await db.$queryRaw<{ ownerId: string }[]>`
+        SELECT "ownerId" FROM "Roadmap" WHERE id = ${roadmapId} FOR UPDATE
+      `;
+      if (!row) throw new NotFoundException("Roadmap not found");
+      if (row.ownerId !== ownerId) throw new ForbiddenException();
+      return write(db, await this.getOwnedRoadmap(db, ownerId, roadmapId));
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   }
 
   async updateRoadmap(ownerId: string, roadmapId: string, input: UpdateRoadmapInput) {
@@ -146,29 +169,16 @@ export class RoadmapService {
   }
 
   async addMilestone(ownerId: string, roadmapId: string, input: CreateMilestoneInput) {
-    const roadmap = await this.prisma.roadmap.findUnique({ where: { id: roadmapId } });
-    if (!roadmap) throw new NotFoundException("Roadmap not found");
-    if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
-
-    if (input.dependsOn.length > 0) {
-      const deps = await this.prisma.milestone.findMany({
-        where: { id: { in: input.dependsOn }, roadmapId },
-        select: { id: true },
+    return this.withLockedRoadmap(ownerId, roadmapId, async (db, roadmap) => {
+      const dependsOn = this.validateDependencies(roadmap.milestones, input.dependsOn);
+      return db.milestone.create({
+        data: {
+          roadmapId,
+          title: input.title,
+          description: input.description,
+          dependsOn: { connect: dependsOn.map((id) => ({ id })) },
+        },
       });
-      if (deps.length !== input.dependsOn.length) {
-        throw new BadRequestException(
-          "dependsOn must reference existing milestones in the same roadmap",
-        );
-      }
-    }
-
-    return this.prisma.milestone.create({
-      data: {
-        roadmapId,
-        title: input.title,
-        description: input.description,
-        dependsOn: { connect: input.dependsOn.map((id) => ({ id })) },
-      },
     });
   }
 
@@ -178,20 +188,7 @@ export class RoadmapService {
     milestoneId: string,
     input: UpdateMilestoneInput,
   ) {
-    const roadmap = await this.prisma.roadmap.findUnique({ where: { id: roadmapId } });
-    if (!roadmap) throw new NotFoundException("Roadmap not found");
-    if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
-
-    const milestone = await this.prisma.milestone.findUnique({ where: { id: milestoneId } });
-    if (!milestone || milestone.roadmapId !== roadmapId) {
-      throw new NotFoundException("Milestone not found");
-    }
-
-    await this.prisma.milestone.update({
-      where: { id: milestoneId },
-      data: { title: input.title, description: input.description },
-    });
-    return this.getForOwner(ownerId, roadmapId);
+    return this.saveMilestone(ownerId, roadmapId, milestoneId, input);
   }
 
   async updateMilestoneDependencies(
@@ -200,43 +197,56 @@ export class RoadmapService {
     milestoneId: string,
     dependsOn: string[],
   ) {
-    const roadmap = await this.prisma.roadmap.findUnique({ where: { id: roadmapId } });
-    if (!roadmap) throw new NotFoundException("Roadmap not found");
-    if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
+    return this.saveMilestone(ownerId, roadmapId, milestoneId, { dependsOn });
+  }
 
-    const allMilestones = await this.prisma.milestone.findMany({
-      where: { roadmapId },
-      select: { id: true, dependsOn: { select: { id: true } } },
+  private saveMilestone(
+    ownerId: string,
+    roadmapId: string,
+    milestoneId: string,
+    input: Partial<UpdateMilestoneInput>,
+  ) {
+    return this.withLockedRoadmap(ownerId, roadmapId, async (db, roadmap) => {
+      const milestone = roadmap.milestones.find((item) => item.id === milestoneId);
+      if (!milestone) throw new NotFoundException("Milestone not found");
+
+      const data: Prisma.MilestoneUpdateInput = {};
+      if (input.title !== undefined) data.title = input.title;
+      if (input.description !== undefined) data.description = input.description;
+      if (input.dependsOn !== undefined) {
+        const ids = this.validateDependencies(roadmap.milestones, input.dependsOn, milestone);
+        data.dependsOn = { set: ids.map((id) => ({ id })) };
+      }
+      await db.milestone.update({ where: { id: milestoneId }, data });
+      return this.toRoadmapDto(await this.getOwnedRoadmap(db, ownerId, roadmapId));
     });
-    const milestoneIds = new Set(allMilestones.map((m) => m.id));
-    if (!milestoneIds.has(milestoneId)) throw new NotFoundException("Milestone not found");
+  }
 
-    if (dependsOn.includes(milestoneId)) {
+  private validateDependencies(
+    milestones: MilestoneWithDeps[],
+    dependsOn: string[],
+    milestone?: MilestoneWithDeps,
+  ): string[] {
+    const ids = [...new Set(dependsOn)];
+    const byId = new Map(milestones.map((item) => [item.id, item]));
+    if (milestone && ids.includes(milestone.id)) {
       throw new BadRequestException("A milestone cannot depend on itself");
     }
-    for (const id of dependsOn) {
-      if (!milestoneIds.has(id)) {
-        throw new BadRequestException(
-          "dependsOn must reference existing milestones in the same roadmap",
-        );
-      }
+    if (ids.some((id) => !byId.has(id))) {
+      throw new BadRequestException(
+        "dependsOn must reference existing milestones in the same roadmap",
+      );
     }
-
-    const graph = new Map(allMilestones.map((m) => [m.id, m.dependsOn.map((d) => d.id)]));
-    for (const candidate of dependsOn) {
-      // If milestoneId is already reachable *from* candidate, candidate
-      // transitively depends on milestoneId — making milestoneId depend on
-      // candidate too would close a cycle.
-      if (this.isReachable(candidate, milestoneId, graph)) {
+    if (milestone) {
+      const graph = new Map(milestones.map((item) => [item.id, item.dependsOn.map((d) => d.id)]));
+      if (ids.some((id) => this.isReachable(id, milestone.id, graph))) {
         throw new BadRequestException("This dependency would create a cycle in the roadmap");
       }
+      if (milestone.status === "done" && ids.some((id) => byId.get(id)?.status !== "done")) {
+        throw new BadRequestException("Reopen the milestone before adding unfinished dependencies");
+      }
     }
-
-    await this.prisma.milestone.update({
-      where: { id: milestoneId },
-      data: { dependsOn: { set: dependsOn.map((id) => ({ id })) } },
-    });
-    return this.getForOwner(ownerId, roadmapId);
+    return ids;
   }
 
   private isReachable(from: string, target: string, graph: Map<string, string[]>): boolean {
@@ -255,19 +265,15 @@ export class RoadmapService {
   }
 
   async deleteMilestone(ownerId: string, roadmapId: string, milestoneId: string) {
-    const roadmap = await this.prisma.roadmap.findUnique({ where: { id: roadmapId } });
-    if (!roadmap) throw new NotFoundException("Roadmap not found");
-    if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
+    return this.withLockedRoadmap(ownerId, roadmapId, async (db, roadmap) => {
+      if (!roadmap.milestones.some((item) => item.id === milestoneId)) {
+        throw new NotFoundException("Milestone not found");
+      }
 
-    const milestone = await this.prisma.milestone.findUnique({ where: { id: milestoneId } });
-    if (!milestone || milestone.roadmapId !== roadmapId) {
-      throw new NotFoundException("Milestone not found");
-    }
-
-    // Implicit m2m dependsOn/requiredBy rows are cascade-deleted by Prisma;
-    // other milestones simply lose this as a dependency.
-    await this.prisma.milestone.delete({ where: { id: milestoneId } });
-    return this.getForOwner(ownerId, roadmapId);
+      // Deleting the milestone also removes its dependency links.
+      await db.milestone.delete({ where: { id: milestoneId } });
+      return this.toRoadmapDto(await this.getOwnedRoadmap(db, ownerId, roadmapId));
+    });
   }
 
   async setMilestoneStatus(
@@ -276,29 +282,25 @@ export class RoadmapService {
     milestoneId: string,
     status: MilestoneStatus,
   ) {
-    const roadmap = await this.prisma.roadmap.findUnique({
-      where: { id: roadmapId },
-      include: roadmapWithMilestones,
-    });
-    if (!roadmap) throw new NotFoundException("Roadmap not found");
-    if (roadmap.ownerId !== ownerId) throw new ForbiddenException();
+    return this.withLockedRoadmap(ownerId, roadmapId, async (db, roadmap) => {
+      const milestone = roadmap.milestones.find((item) => item.id === milestoneId);
+      if (!milestone) throw new NotFoundException("Milestone not found");
+      if (milestone.status === status) return this.toRoadmapDto(roadmap);
 
-    const milestone = roadmap.milestones.find((m) => m.id === milestoneId);
-    if (!milestone) throw new NotFoundException("Milestone not found");
-
-    if (status === "done") {
-      const doneIds = new Set(
-        roadmap.milestones.filter((m) => m.status === "done").map((m) => m.id),
-      );
-      const blocked = milestone.dependsOn.some((d) => !doneIds.has(d.id));
-      if (blocked) {
-        throw new BadRequestException(
-          "Cannot complete a milestone before its dependencies are done",
-        );
+      const completed = roadmap.milestones.filter((item) => item.status === "done");
+      if (status === "done") {
+        const doneIds = new Set(completed.map((item) => item.id));
+        if (milestone.dependsOn.some((dependency) => !doneIds.has(dependency.id))) {
+          throw new BadRequestException(
+            "Cannot complete a milestone before its dependencies are done",
+          );
+        }
+      } else if (completed.some((item) => item.dependsOn.some((dep) => dep.id === milestoneId))) {
+        throw new BadRequestException("Reopen completed dependent milestones first");
       }
-    }
 
-    await this.prisma.milestone.update({ where: { id: milestoneId }, data: { status } });
-    return this.getForOwner(ownerId, roadmapId);
+      await db.milestone.update({ where: { id: milestoneId }, data: { status } });
+      return this.toRoadmapDto(await this.getOwnedRoadmap(db, ownerId, roadmapId));
+    });
   }
 }
